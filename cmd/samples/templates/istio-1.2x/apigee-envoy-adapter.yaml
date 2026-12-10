@@ -86,8 +86,14 @@ spec:
 {{- end}}
       volumes:
       - name: apigee-remote-service-envoy
+{{- if .ConfigSecret}}
+        secret:
+          defaultMode: 420
+          secretName: apigee-remote-service-envoy
+{{- else}}
         configMap:
           name: apigee-remote-service-envoy
+{{- end}}
 {{- if .IsGCPManaged}}
   {{- if .AnalyticsSecret}}
       - name: analytics-secret

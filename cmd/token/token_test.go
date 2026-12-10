@@ -543,3 +543,74 @@ func generateConfig(t *testing.T) []byte {
 
 	return yamlBuffer.Bytes()
 }
+
+func TestTokenRotateCertWithSecretConfig(t *testing.T) {
+	_, key := generateJWK(t)
+	var gotUser, gotPass string
+	m := http.NewServeMux()
+	m.HandleFunc("/remote-token/certs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]interface{}{
+			"keys": []interface{}{key},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	m.HandleFunc("/remote-service/rotate", func(w http.ResponseWriter, r *http.Request) {
+		gotUser, gotPass, _ = r.BasicAuth()
+		w.WriteHeader(http.StatusOK)
+	})
+	ts := httptest.NewServer(m)
+	defer ts.Close()
+
+	plainConfig := `tenant:
+  internal_api: https://istioservices.apigee.net/edgemicro
+  remote_service_api: https://org-env.apigee.net/remote-service
+  org_name: hi
+  env_name: test
+  key: secret-cfg-key
+  secret: secret-cfg-val
+`
+	secretCRD := server.SecretCRD{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Type:       "Opaque",
+		Metadata: server.Metadata{
+			Name:      "apigee-remote-service-envoy",
+			Namespace: "apigee",
+		},
+		Data: map[string]string{
+			"config.yaml": base64.StdEncoding.EncodeToString([]byte(plainConfig)),
+		},
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(secretCRD); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpFile, err := os.CreateTemp("", "secret-config-*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	tmpFile.Close()
+
+	print := testutil.Printer("TestTokenRotateCertWithSecretConfig")
+	rootArgs := &shared.RootArgs{}
+	flags := []string{"token", "rotate-cert", "--config", tmpFile.Name()}
+	rootCmd := cmd.GetRootCmd(flags, print.Printf)
+	shared.AddCommandWithFlags(rootCmd, rootArgs, testCmd(rootArgs, print.Printf, ts.URL))
+
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("want no error, got: %v", err)
+	}
+	if gotUser != "secret-cfg-key" || gotPass != "secret-cfg-val" {
+		t.Fatalf("got BasicAuth (%q, %q), want (secret-cfg-key, secret-cfg-val)", gotUser, gotPass)
+	}
+	print.Check(t, []string{"certificate successfully rotated"})
+}

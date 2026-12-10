@@ -595,3 +595,183 @@ func fakeServiceAccount() string {
 }`)
 	return base64.StdEncoding.EncodeToString(sa)
 }
+
+func generateSecretConfig(t *testing.T) []byte {
+	t.Helper()
+	var yamlBuffer bytes.Buffer
+	yamlEncoder := yaml.NewEncoder(&yamlBuffer)
+	yamlEncoder.SetIndent(2)
+
+	config := server.DefaultConfig()
+	config.Tenant.InternalAPI = server.LegacySaaSInternalBase
+	config.Tenant.RemoteServiceAPI = "https://RUNTIME:9001/remote-service"
+	config.Tenant.OrgName = "hi"
+	config.Tenant.EnvName = "test"
+	config.Tenant.Key = "legacy-key"
+	config.Tenant.Secret = "legacy-secret"
+	config.Auth.AppendMetadataHeaders = true
+	if err := yamlEncoder.Encode(config); err != nil {
+		t.Fatal(err)
+	}
+	configYAML := yamlBuffer.String()
+
+	secretCRD := server.SecretCRD{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Type:       "Opaque",
+		Metadata: server.Metadata{
+			Name:      "apigee-remote-service-envoy",
+			Namespace: "apigee",
+		},
+		Data: map[string]string{
+			"config.yaml": base64.StdEncoding.EncodeToString([]byte(configYAML)),
+		},
+	}
+
+	yamlBuffer.Reset()
+	yamlEncoder = yaml.NewEncoder(&yamlBuffer)
+	yamlEncoder.SetIndent(2)
+	if err := yamlEncoder.Encode(secretCRD); err != nil {
+		t.Fatal(err)
+	}
+	return yamlBuffer.Bytes()
+}
+
+func TestCreateIstioConfigsVolumeKind(t *testing.T) {
+	templates := []string{"istio-1.7", "istio-1.9", "istio-1.20"}
+
+	verifyAdapterConfigVolume := func(t *testing.T, filename string, wantSecret bool) {
+		t.Helper()
+		yamlFile, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoder := yaml.NewDecoder(bytes.NewReader(yamlFile))
+		cfg := make(map[string]interface{})
+		if err := decoder.Decode(&cfg); err != nil {
+			t.Fatal(err)
+		}
+		spec := cfg["spec"].(map[string]interface{})
+		tmpl := spec["template"].(map[string]interface{})
+		podSpec := tmpl["spec"].(map[string]interface{})
+		vols := podSpec["volumes"].([]interface{})
+		found := false
+		for _, v := range vols {
+			vol := v.(map[string]interface{})
+			if vol["name"].(string) != "apigee-remote-service-envoy" {
+				continue
+			}
+			found = true
+			if wantSecret {
+				sec, ok := vol["secret"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("expected secret volume for %s, got %+v", filename, vol)
+				}
+				if sec["secretName"] != "apigee-remote-service-envoy" {
+					t.Fatalf("got secretName=%v, want apigee-remote-service-envoy", sec["secretName"])
+				}
+				if _, hasCM := vol["configMap"]; hasCM {
+					t.Fatalf("secret volume must not also define configMap: %+v", vol)
+				}
+			} else {
+				cm, ok := vol["configMap"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("expected configMap volume for %s, got %+v", filename, vol)
+				}
+				if cm["name"] != "apigee-remote-service-envoy" {
+					t.Fatalf("got configMap.name=%v, want apigee-remote-service-envoy", cm["name"])
+				}
+				if _, hasSec := vol["secret"]; hasSec {
+					t.Fatalf("configMap volume must not also define secret: %+v", vol)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("volume apigee-remote-service-envoy not found in %s", filename)
+		}
+	}
+
+	secretFile, err := os.CreateTemp("", "secret-config-*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(secretFile.Name())
+	if _, err := secretFile.Write(generateSecretConfig(t)); err != nil {
+		t.Fatal(err)
+	}
+	secretFile.Close()
+
+	cmFile, err := os.CreateTemp("", "cm-config-*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(cmFile.Name())
+	// Build a ConfigMap config compatible with istio-1.7 too (append_metadata_headers=true).
+	var cmBuf bytes.Buffer
+	enc := yaml.NewEncoder(&cmBuf)
+	enc.SetIndent(2)
+	cfg := server.DefaultConfig()
+	cfg.Tenant.RemoteServiceAPI = "https://RUNTIME:9001/remote-service"
+	cfg.Tenant.OrgName = "hi"
+	cfg.Tenant.EnvName = "test"
+	cfg.Auth.AppendMetadataHeaders = true
+	if err := enc.Encode(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cmCRD := server.ConfigMapCRD{
+		APIVersion: "v1",
+		Kind:       "ConfigMap",
+		Metadata:   server.Metadata{Name: "apigee-remote-service-envoy", Namespace: "apigee"},
+		Data:       map[string]string{"config.yaml": cmBuf.String()},
+	}
+	cmBuf.Reset()
+	enc = yaml.NewEncoder(&cmBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cmCRD); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmFile.Write(cmBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	cmFile.Close()
+
+	for _, tmplName := range templates {
+		t.Run(tmplName+" mounts Secret for Secret config", func(t *testing.T) {
+			tmpDir, err := os.MkdirTemp("", "samples-sec-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			print := testutil.Printer(tmplName + "-secret")
+			rootArgs := &shared.RootArgs{}
+			outDir := path.Join(tmpDir, "out")
+			flags := []string{"samples", "create", "-t", tmplName, "--out", outDir, "-c", secretFile.Name()}
+			rootCmd := cmd.GetRootCmd(flags, print.Printf)
+			shared.AddCommandWithFlags(rootCmd, rootArgs, Cmd(rootArgs, print.Printf))
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("samples create failed: %v", err)
+			}
+			verifyAdapterConfigVolume(t, path.Join(outDir, "apigee-envoy-adapter.yaml"), true)
+		})
+
+		t.Run(tmplName+" mounts ConfigMap for ConfigMap config", func(t *testing.T) {
+			tmpDir, err := os.MkdirTemp("", "samples-cm-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			print := testutil.Printer(tmplName + "-cm")
+			rootArgs := &shared.RootArgs{}
+			outDir := path.Join(tmpDir, "out")
+			flags := []string{"samples", "create", "-t", tmplName, "--out", outDir, "-c", cmFile.Name()}
+			rootCmd := cmd.GetRootCmd(flags, print.Printf)
+			shared.AddCommandWithFlags(rootCmd, rootArgs, Cmd(rootArgs, print.Printf))
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("samples create failed: %v", err)
+			}
+			verifyAdapterConfigVolume(t, path.Join(outDir, "apigee-envoy-adapter.yaml"), false)
+		})
+	}
+}
