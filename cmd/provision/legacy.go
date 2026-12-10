@@ -16,6 +16,7 @@ package provision
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -47,6 +49,10 @@ const (
 
 	internalProxyName = "edgemicro-internal"
 	internalProxy     = "internal-proxy"
+
+	// Organization-scoped KVM prefix read by edgemicro-internal's Authenticate callout.
+	// Note: "edgemico" (without the 'r') matches Credential.KVM_KEY_PREFIX in edge-micro-javacallout.
+	opdkCredentialKVMPrefix = "apigee$edgemico$credentials$"
 )
 
 func (p *provision) deployInternalProxy(replaceVirtualHosts func(proxyDir string) error, tempDir string, verbosef shared.FormatFn) error {
@@ -167,6 +173,65 @@ func newHash() (string, error) {
 	return str, nil
 }
 
+func opdkCredentialKVMName(org, env string) string {
+	return fmt.Sprintf("%s%s$%s", opdkCredentialKVMPrefix, org, env)
+}
+
+// hashOPDKCredentialSecret matches com.apigee.edgemicro.javacallout.Credential.hashValue:
+// standard base64 (no line wrapping) of SHA-256 over the UTF-8 secret bytes.
+func hashOPDKCredentialSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// storeOPDKCredentialInKVM writes the runtime credential directly into the
+// organization-scoped KVM via the Management API so the caller's KVM write
+// permissions are enforced instead of relying on the internal-proxy /credential flow.
+func (p *provision) storeOPDKCredentialInKVM(cred *keySecret) error {
+	credKVMName := opdkCredentialKVMName(p.Org, p.Env)
+	entry := apigee.Entry{
+		Name:  cred.Key,
+		Value: hashOPDKCredentialSecret(cred.Secret),
+	}
+	kvm := apigee.KVM{
+		Name:    credKVMName,
+		Entries: []apigee.Entry{entry},
+	}
+
+	req, err := p.ApigeeClient.NewRequestNoEnv(http.MethodPost, "keyvaluemaps", kvm)
+	if err != nil {
+		return err
+	}
+	resp, err := p.ApigeeClient.Do(req, nil)
+	if err == nil {
+		return nil
+	}
+	if resp == nil || resp.StatusCode != http.StatusConflict {
+		return err
+	}
+
+	// KVM already exists: update it in place (non-CPS OPDK).
+	updatePath := path.Join("keyvaluemaps", credKVMName)
+	req, err = p.ApigeeClient.NewRequestNoEnv(http.MethodPost, updatePath, kvm)
+	if err != nil {
+		return err
+	}
+	resp, err = p.ApigeeClient.Do(req, nil)
+	if err == nil {
+		return nil
+	}
+	// CPS-enabled organizations reject map-level POST updates and require /entries.
+	if resp != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusMethodNotAllowed) {
+		entriesPath := path.Join("keyvaluemaps", credKVMName, "entries")
+		req, err = p.ApigeeClient.NewRequestNoEnv(http.MethodPost, entriesPath, entry)
+		if err != nil {
+			return err
+		}
+		_, err = p.ApigeeClient.Do(req, nil)
+	}
+	return err
+}
+
 func (p *provision) createLegacyCredential(printf shared.FormatFn) (*keySecret, error) {
 	printf("creating credential...")
 
@@ -181,6 +246,14 @@ func (p *provision) createLegacyCredential(printf shared.FormatFn) (*keySecret, 
 	cred := &keySecret{
 		Key:    key,
 		Secret: secret,
+	}
+
+	if p.IsOPDK {
+		if err := p.storeOPDKCredentialInKVM(cred); err != nil {
+			return nil, err
+		}
+		printf("credential created")
+		return cred, nil
 	}
 
 	credentialURL := fmt.Sprintf(legacyCredentialURLFormat, p.InternalProxyURL, p.Org, p.Env)

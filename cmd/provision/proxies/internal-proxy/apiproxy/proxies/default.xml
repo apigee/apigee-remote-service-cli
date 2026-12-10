@@ -10,6 +10,14 @@
     <Response/>
   </PreFlow>
   <Flows>
+    <Flow name="BlockCredential">
+      <Request>
+        <Step>
+          <Name>Return404</Name>
+        </Step>
+      </Request>
+      <Condition>(request.path JavaRegex "(?is).*credential.*")</Condition>
+    </Flow>
     <Flow name="Version">
       <Response>
         <Step>
@@ -42,16 +50,6 @@
         </Step>
       </Response>
       <Condition>(proxy.pathsuffix MatchesPath "/quotas**") and (request.verb = "POST")</Condition>
-    </Flow>
-    <Flow name="Callout">
-      <Description/>
-      <Request/>
-      <Response>
-        <Step>
-          <Name>Callout</Name>
-        </Step>
-      </Response>
-      <Condition>(proxy.pathsuffix MatchesPath "/credential/**")</Condition>
     </Flow>
     <Flow name="Bootstrap">
       <Response>
