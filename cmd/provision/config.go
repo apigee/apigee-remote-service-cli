@@ -88,15 +88,31 @@ func (p *provision) printConfig(config *server.Config, printf shared.FormatFn, v
 	}
 	configYAML := yamlBuffer.String()
 
-	data := map[string]string{"config.yaml": configYAML}
-	configCRD := server.ConfigMapCRD{
-		APIVersion: "v1",
-		Kind:       "ConfigMap",
-		Metadata: server.Metadata{
-			Name:      defaultResourceName,
-			Namespace: p.Namespace,
-		},
-		Data: data,
+	var configCRD interface{}
+	hasTenantCredentials := config.Tenant.Key != "" || config.Tenant.Secret != ""
+	if hasTenantCredentials {
+		configCRD = server.SecretCRD{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Type:       "Opaque",
+			Metadata: server.Metadata{
+				Name:      defaultResourceName,
+				Namespace: p.Namespace,
+			},
+			Data: map[string]string{
+				"config.yaml": base64.StdEncoding.EncodeToString([]byte(configYAML)),
+			},
+		}
+	} else {
+		configCRD = server.ConfigMapCRD{
+			APIVersion: "v1",
+			Kind:       "ConfigMap",
+			Metadata: server.Metadata{
+				Name:      defaultResourceName,
+				Namespace: p.Namespace,
+			},
+			Data: map[string]string{"config.yaml": configYAML},
+		}
 	}
 
 	yamlBuffer.Reset()
@@ -162,6 +178,10 @@ func (p *provision) printConfig(config *server.Config, printf shared.FormatFn, v
 		printf("# WARNING: verification of provision failed. May not be valid.")
 	}
 	printf(yamlBuffer.String())
+
+	if hasTenantCredentials {
+		shared.Errorf("\nNOTE: Tenant credentials are stored in Kubernetes Secret %q in namespace %q. If upgrading from an earlier release, delete any previously created ConfigMap %q in that namespace and update your Deployment to mount the Secret.", defaultResourceName, p.Namespace, defaultResourceName)
+	}
 
 	return nil
 }

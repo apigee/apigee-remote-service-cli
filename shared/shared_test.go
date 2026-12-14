@@ -778,3 +778,179 @@ func generateCert() ([]byte, []byte, error) {
 
 	return keyBuf.Bytes(), certBuf.Bytes(), nil
 }
+
+func TestLoadServerConfigFormats(t *testing.T) {
+	writeTemp := func(t *testing.T, content string) string {
+		t.Helper()
+		f, err := os.CreateTemp("", "shared-cfg-*.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(f.Name()) })
+		if _, err := f.WriteString(content); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return f.Name()
+	}
+
+	opdkConfigYAML := `tenant:
+  internal_api: https://opdk.apigee.net/edgemicro
+  remote_service_api: https://opdk.apigee.net/remote-service
+  org_name: myorg
+  env_name: myenv
+  key: my-key
+  secret: my-secret
+`
+
+	t.Run("loads Kubernetes Secret CRD and resolves RootArgs", func(t *testing.T) {
+		secretCRD := &server.SecretCRD{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Type:       "Opaque",
+			Metadata: server.Metadata{
+				Name:      "apigee-remote-service-envoy",
+				Namespace: "sec-ns",
+			},
+			Data: map[string]string{
+				"config.yaml": base64.StdEncoding.EncodeToString([]byte(opdkConfigYAML)),
+			},
+		}
+		doc, err := makeYAML(secretCRD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := writeTemp(t, doc)
+
+		cfg, fromSecret, err := LoadServerConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadServerConfig: %v", err)
+		}
+		if !fromSecret {
+			t.Fatalf("expected fromSecret=true")
+		}
+		if cfg.Tenant.Key != "my-key" || cfg.Tenant.Secret != "my-secret" {
+			t.Fatalf("unexpected credentials: (%q, %q)", cfg.Tenant.Key, cfg.Tenant.Secret)
+		}
+		if cfg.Global.Namespace != "sec-ns" {
+			t.Fatalf("got namespace %q, want sec-ns", cfg.Global.Namespace)
+		}
+
+		r := &RootArgs{
+			ConfigPath: cfgPath,
+			Token:      "tok",
+		}
+		if err := r.Resolve(false, true); err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if !r.ConfigIsSecret || !r.IsOPDK || r.Org != "myorg" || r.Env != "myenv" || r.Namespace != "sec-ns" {
+			t.Fatalf("unexpected resolved args: secret=%v opdk=%v org=%q env=%q ns=%q",
+				r.ConfigIsSecret, r.IsOPDK, r.Org, r.Env, r.Namespace)
+		}
+	})
+
+	t.Run("loads legacy ConfigMap with credentials and warns to stderr", func(t *testing.T) {
+		cmDoc, err := makeYAML(makeConfigCRD(opdkConfigYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := writeTemp(t, cmDoc)
+
+		origStderr := os.Stderr
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = pw
+		cfg, fromSecret, loadErr := LoadServerConfig(cfgPath)
+		pw.Close()
+		os.Stderr = origStderr
+
+		stderrOut, err := io.ReadAll(pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loadErr != nil {
+			t.Fatalf("LoadServerConfig: %v", loadErr)
+		}
+		if fromSecret {
+			t.Fatalf("expected fromSecret=false for ConfigMap")
+		}
+		if cfg.Tenant.Key != "my-key" || cfg.Tenant.Secret != "my-secret" {
+			t.Fatalf("unexpected credentials: (%q, %q)", cfg.Tenant.Key, cfg.Tenant.Secret)
+		}
+		if !strings.Contains(string(stderrOut), "WARNING:") || !strings.Contains(string(stderrOut), "ConfigMap") {
+			t.Fatalf("expected stderr warning about plaintext ConfigMap, got: %q", string(stderrOut))
+		}
+	})
+
+	t.Run("loads plain config.yaml", func(t *testing.T) {
+		cfgPath := writeTemp(t, opdkConfigYAML)
+		cfg, fromSecret, err := LoadServerConfig(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadServerConfig: %v", err)
+		}
+		if fromSecret {
+			t.Fatalf("expected fromSecret=false for plain file")
+		}
+		if cfg.Tenant.Key != "my-key" || cfg.Tenant.Secret != "my-secret" {
+			t.Fatalf("unexpected credentials: (%q, %q)", cfg.Tenant.Key, cfg.Tenant.Secret)
+		}
+	})
+
+	t.Run("rejects invalid base64 in Secret", func(t *testing.T) {
+		secretCRD := &server.SecretCRD{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Metadata:   server.Metadata{Name: "apigee-remote-service-envoy", Namespace: "apigee"},
+			Data:       map[string]string{"config.yaml": "!!!not-base64!!!"},
+		}
+		doc, err := makeYAML(secretCRD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadServerConfig(writeTemp(t, doc)); err == nil || !strings.Contains(err.Error(), "decoding config.yaml") {
+			t.Fatalf("expected base64 decode error, got %v", err)
+		}
+	})
+
+	t.Run("rejects invalid YAML inside Secret", func(t *testing.T) {
+		secretCRD := &server.SecretCRD{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Metadata:   server.Metadata{Name: "apigee-remote-service-envoy", Namespace: "apigee"},
+			Data:       map[string]string{"config.yaml": base64.StdEncoding.EncodeToString([]byte(":\n\t[invalid"))},
+		}
+		doc, err := makeYAML(secretCRD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadServerConfig(writeTemp(t, doc)); err == nil || !strings.Contains(err.Error(), "bad config file format") {
+			t.Fatalf("expected bad config file format error, got %v", err)
+		}
+	})
+
+	t.Run("rejects invalid outer YAML", func(t *testing.T) {
+		if _, _, err := LoadServerConfig(writeTemp(t, ":\n\t[invalid")); err == nil || !strings.Contains(err.Error(), "bad config file format") {
+			t.Fatalf("expected bad config file format error, got %v", err)
+		}
+	})
+
+	t.Run("validates decoded Secret config fields", func(t *testing.T) {
+		secretCRD := &server.SecretCRD{
+			APIVersion: "v1",
+			Kind:       "Secret",
+			Metadata:   server.Metadata{Name: "apigee-remote-service-envoy", Namespace: "apigee"},
+			Data:       map[string]string{"config.yaml": base64.StdEncoding.EncodeToString([]byte("tenant:\n  org_name: only-org\n"))},
+		}
+		doc, err := makeYAML(secretCRD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadServerConfig(writeTemp(t, doc)); err == nil || !strings.Contains(err.Error(), "tenant.remote_service_api is required") {
+			t.Fatalf("expected validation error, got %v", err)
+		}
+	})
+}

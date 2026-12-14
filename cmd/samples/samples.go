@@ -27,7 +27,6 @@ import (
 
 	"github.com/apigee/apigee-remote-service-cli/v2/cmd"
 	"github.com/apigee/apigee-remote-service-cli/v2/shared"
-	"github.com/apigee/apigee-remote-service-envoy/v2/server"
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 )
@@ -81,6 +80,7 @@ type samples struct {
 	TLS             tls
 	ImageTag        string
 	AnalyticsSecret bool // existence of sa credentials for analytics uploading
+	ConfigSecret    bool // true when config.yaml is stored in a Kubernetes Secret
 }
 
 type targetService struct {
@@ -214,11 +214,12 @@ func (s *samples) validateFieldsFromFlags(c *cobra.Command) error {
 }
 
 func (s *samples) loadConfig() error {
-	s.ServerConfig = &server.Config{}
-	err := s.ServerConfig.Load(s.ConfigPath, "", "", false)
+	cfg, fromSecret, err := shared.LoadServerConfig(s.ConfigPath)
 	if err != nil {
 		return err
 	}
+	s.ServerConfig = cfg
+	s.ConfigIsSecret = fromSecret
 
 	return s.parseConfig()
 }
@@ -244,6 +245,7 @@ func (s *samples) parseConfig() error {
 	s.Env = s.ServerConfig.Tenant.EnvName
 	s.Namespace = s.ServerConfig.Global.Namespace
 	s.JWTProviderKey = s.ServerConfig.Auth.JWTProviderKey
+	s.ConfigSecret = s.ConfigIsSecret
 
 	// handle configs for analytics-related credential
 	if s.ServerConfig.IsGCPManaged() {

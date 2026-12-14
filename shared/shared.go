@@ -15,8 +15,10 @@
 package shared
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/url"
@@ -28,6 +30,7 @@ import (
 	"github.com/apigee/apigee-remote-service-cli/v2/testutil"
 	"github.com/apigee/apigee-remote-service-envoy/v2/server"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -90,7 +93,8 @@ type RootArgs struct {
 	TLSCertFile        string
 	TLSKeyFile         string
 
-	ServerConfig *server.Config // config loaded from ConfigPath
+	ServerConfig   *server.Config // config loaded from ConfigPath
+	ConfigIsSecret bool           // true if ConfigPath stored config.yaml in a Kubernetes Secret CRD
 
 	// the following is derived in Resolve()
 	InternalProxyURL      string
@@ -297,16 +301,86 @@ type OverrideEnv struct {
 	HostAlias string `yaml:"hostAlias"`
 }
 
+// LoadServerConfig loads a server.Config from configPath, supporting:
+// - Kubernetes Secret CRDs storing base64-encoded data["config.yaml"]
+// - Kubernetes ConfigMap CRDs storing data["config.yaml"]
+// - Plain YAML server.Config files
+// It also returns true if config.yaml was loaded from a Kubernetes Secret CRD.
+func LoadServerConfig(configPath string) (*server.Config, bool, error) {
+	yamlFile, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var (
+		fromSecret       bool
+		fromConfigMap    bool
+		secretConfigYAML []byte
+		secretNamespace  string
+	)
+
+	decoder := yaml.NewDecoder(bytes.NewReader(yamlFile))
+	for {
+		var crd server.ConfigMapCRD
+		err := decoder.Decode(&crd)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("bad config file format: %w", err)
+		}
+		switch crd.Kind {
+		case "ConfigMap":
+			if _, ok := crd.Data["config.yaml"]; ok {
+				fromConfigMap = true
+			}
+		case "Secret":
+			if encoded, ok := crd.Data["config.yaml"]; ok {
+				decoded, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil {
+					return nil, false, fmt.Errorf("decoding config.yaml from Secret %q: %w", crd.Metadata.Name, err)
+				}
+				fromSecret = true
+				secretConfigYAML = decoded
+				secretNamespace = crd.Metadata.Namespace
+			}
+		}
+	}
+
+	cfg := &server.Config{}
+	if !fromSecret {
+		if err := cfg.Load(configPath, "", "", false); err != nil {
+			return nil, false, err
+		}
+		if fromConfigMap && (cfg.Tenant.Key != "" || cfg.Tenant.Secret != "") {
+			Errorf("WARNING: config %q stores tenant credentials in a plaintext Kubernetes ConfigMap; re-run 'provision' to store them in a Secret and delete the old ConfigMap.", configPath)
+		}
+		return cfg, false, nil
+	}
+
+	if err := yaml.Unmarshal(secretConfigYAML, cfg); err != nil {
+		return nil, false, fmt.Errorf("bad config file format: %w", err)
+	}
+	if secretNamespace != "" {
+		cfg.Global.Namespace = secretNamespace
+	}
+	if err := cfg.Validate(false); err != nil {
+		return nil, false, err
+	}
+	return cfg, true, nil
+}
+
 func (r *RootArgs) loadConfig() error {
 	if r.ConfigPath == "" {
 		return nil
 	}
 
-	r.ServerConfig = &server.Config{}
-	err := r.ServerConfig.Load(r.ConfigPath, "", "", false)
+	cfg, fromSecret, err := LoadServerConfig(r.ConfigPath)
 	if err != nil {
 		return err
 	}
+	r.ServerConfig = cfg
+	r.ConfigIsSecret = fromSecret
 
 	r.RuntimeBase = strings.Split(r.ServerConfig.Tenant.RemoteServiceAPI, remoteServicePath)[0]
 
