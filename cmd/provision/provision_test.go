@@ -18,14 +18,18 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -414,7 +418,14 @@ func serveMux(t *testing.T) *http.ServeMux {
 			}
 		case http.MethodPost:
 			if strings.Contains(r.URL.Path, "keyvaluemaps") {
-				if strings.Contains(r.URL.Path, "conflictkvm") {
+				if !strings.Contains(r.URL.Path, "/environments/") {
+					if strings.Contains(r.URL.Path, "nocred") {
+						w.WriteHeader(http.StatusForbidden)
+					} else {
+						w.WriteHeader(http.StatusCreated)
+						_, _ = w.Write([]byte("{}"))
+					}
+				} else if strings.Contains(r.URL.Path, "conflictkvm") {
 					w.WriteHeader(http.StatusConflict)
 					_, _ = w.Write([]byte("{}"))
 				} else if strings.Contains(r.URL.Path, "nokvm") {
@@ -839,5 +850,326 @@ func TestVerifyRemoteServiceProxyError(t *testing.T) {
 
 	if err := rootCmd.Execute(); err == nil {
 		t.Fatalf("want error on verifying remote-service proxies, got nil")
+	}
+}
+
+func TestCreateLegacyCredentialOPDK(t *testing.T) {
+	const (
+		org            = "myorg"
+		env            = "prod"
+		wantKVMName    = "apigee$edgemico$credentials$myorg$prod"
+		createPath     = "/v1/organizations/myorg/keyvaluemaps"
+		updatePath     = "/v1/organizations/myorg/keyvaluemaps/" + wantKVMName
+		entriesPath    = updatePath + "/entries"
+		credentialPath = "/credential/"
+	)
+
+	newProvision := func(t *testing.T, baseURL string) *provision {
+		t.Helper()
+		client, err := apigee.NewEdgeClient(&apigee.EdgeClientOptions{
+			MgmtURL: baseURL,
+			Org:     org,
+			Env:     env,
+			Auth: &apigee.EdgeAuth{
+				Username: "admin",
+				Password: "secret",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEdgeClient: %v", err)
+		}
+		return &provision{
+			RootArgs: &shared.RootArgs{
+				Org:              org,
+				Env:              env,
+				IsOPDK:           true,
+				InternalProxyURL: baseURL,
+				ApigeeClient:     client,
+			},
+		}
+	}
+
+	t.Run("creates new org KVM with sha256 base64 secret", func(t *testing.T) {
+		var gotPath, gotMethod, gotUser, gotPass string
+		var gotKVM apigee.KVM
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, credentialPath) {
+				t.Fatalf("OPDK must not call internal-proxy %s", r.URL.Path)
+			}
+			gotPath = r.URL.Path
+			gotMethod = r.Method
+			gotUser, gotPass, _ = r.BasicAuth()
+			if err := json.NewDecoder(r.Body).Decode(&gotKVM); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("{}"))
+		}))
+		defer ts.Close()
+
+		p := newProvision(t, ts.URL)
+		cred, err := p.createLegacyCredential(shared.NoPrintf)
+		if err != nil {
+			t.Fatalf("createLegacyCredential: %v", err)
+		}
+		if gotMethod != http.MethodPost || gotPath != createPath {
+			t.Fatalf("got %s %s, want POST %s", gotMethod, gotPath, createPath)
+		}
+		if gotUser != "admin" || gotPass != "secret" {
+			t.Fatalf("basic auth mismatch: got (%q, %q)", gotUser, gotPass)
+		}
+		if gotKVM.Name != wantKVMName || gotKVM.Encrypted {
+			t.Fatalf("unexpected KVM header: %+v", gotKVM)
+		}
+		if len(gotKVM.Entries) != 1 {
+			t.Fatalf("want 1 entry, got %d", len(gotKVM.Entries))
+		}
+		sum := sha256.Sum256([]byte(cred.Secret))
+		wantHash := base64.StdEncoding.EncodeToString(sum[:])
+		if gotKVM.Entries[0].Name != cred.Key || gotKVM.Entries[0].Value != wantHash {
+			t.Fatalf("unexpected entry: got %+v, want key=%q hash=%q", gotKVM.Entries[0], cred.Key, wantHash)
+		}
+	})
+
+	t.Run("updates existing org KVM on 409 conflict", func(t *testing.T) {
+		var paths []string
+		var updatedKVM apigee.KVM
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			switch r.URL.Path {
+			case createPath:
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"message":"already exists"}`))
+			case updatePath:
+				if err := json.NewDecoder(r.Body).Decode(&updatedKVM); err != nil {
+					t.Fatalf("decode update body: %v", err)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{}"))
+			default:
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+		}))
+		defer ts.Close()
+
+		p := newProvision(t, ts.URL)
+		cred, err := p.createLegacyCredential(shared.NoPrintf)
+		if err != nil {
+			t.Fatalf("createLegacyCredential: %v", err)
+		}
+		if len(paths) != 2 || paths[0] != createPath || paths[1] != updatePath {
+			t.Fatalf("unexpected request sequence: %v", paths)
+		}
+		if updatedKVM.Name != wantKVMName || len(updatedKVM.Entries) != 1 || updatedKVM.Entries[0].Name != cred.Key {
+			t.Fatalf("unexpected update payload: %+v", updatedKVM)
+		}
+	})
+
+	t.Run("falls back to /entries for CPS-enabled orgs", func(t *testing.T) {
+		var paths []string
+		var gotEntry apigee.Entry
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			switch r.URL.Path {
+			case createPath:
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte("{}"))
+			case updatePath:
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"UpdateKeyValueMap is not supported"}`))
+			case entriesPath:
+				if err := json.NewDecoder(r.Body).Decode(&gotEntry); err != nil {
+					t.Fatalf("decode entry body: %v", err)
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("{}"))
+			default:
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+		}))
+		defer ts.Close()
+
+		p := newProvision(t, ts.URL)
+		cred, err := p.createLegacyCredential(shared.NoPrintf)
+		if err != nil {
+			t.Fatalf("createLegacyCredential: %v", err)
+		}
+		if len(paths) != 3 || paths[2] != entriesPath {
+			t.Fatalf("unexpected request sequence: %v", paths)
+		}
+		if gotEntry.Name != cred.Key || gotEntry.Value != hashOPDKCredentialSecret(cred.Secret) {
+			t.Fatalf("unexpected entry payload: %+v", gotEntry)
+		}
+	})
+
+	t.Run("fails immediately on 403 forbidden without fallback", func(t *testing.T) {
+		calls := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"insufficient permissions"}`))
+		}))
+		defer ts.Close()
+
+		p := newProvision(t, ts.URL)
+		if _, err := p.createLegacyCredential(shared.NoPrintf); err == nil {
+			t.Fatalf("expected error on 403, got nil")
+		}
+		if calls != 1 {
+			t.Fatalf("expected exactly 1 management API call on 403, got %d", calls)
+		}
+	})
+}
+
+func TestCreateLegacyCredentialSaaS(t *testing.T) {
+	var gotPath string
+	var gotBody keySecret
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "keyvaluemaps") {
+			t.Fatalf("Legacy SaaS must not write org KVM directly: %s", r.URL.Path)
+		}
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client, err := apigee.NewEdgeClient(&apigee.EdgeClientOptions{
+		MgmtURL: ts.URL,
+		Org:     "saasorg",
+		Env:     "test",
+		Auth: &apigee.EdgeAuth{
+			BearerToken: "oauth-token",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEdgeClient: %v", err)
+	}
+	p := &provision{
+		RootArgs: &shared.RootArgs{
+			Org:              "saasorg",
+			Env:              "test",
+			IsLegacySaaS:     true,
+			InternalProxyURL: ts.URL,
+			ApigeeClient:     client,
+		},
+	}
+
+	cred, err := p.createLegacyCredential(shared.NoPrintf)
+	if err != nil {
+		t.Fatalf("createLegacyCredential: %v", err)
+	}
+	wantPath := "/credential/organization/saasorg/environment/test"
+	if gotPath != wantPath {
+		t.Fatalf("got path %q, want %q", gotPath, wantPath)
+	}
+	if gotBody.Key != cred.Key || gotBody.Secret != cred.Secret {
+		t.Fatalf("body mismatch: got %+v, want %+v", gotBody, cred)
+	}
+}
+
+func TestInternalProxyCalloutNeverServesCredential(t *testing.T) {
+	data, err := embedded.ReadFile("proxies/internal-proxy/apiproxy/proxies/default.xml")
+	if err != nil {
+		t.Fatalf("reading internal-proxy default.xml: %v", err)
+	}
+
+	type stepXML struct {
+		Name string `xml:"Name"`
+	}
+	type flowXML struct {
+		Name      string    `xml:"name,attr"`
+		Condition string    `xml:"Condition"`
+		Request   []stepXML `xml:"Request>Step"`
+		Response  []stepXML `xml:"Response>Step"`
+	}
+	type proxyEndpointXML struct {
+		Flows []flowXML `xml:"Flows>Flow"`
+	}
+
+	var ep proxyEndpointXML
+	if err := xml.Unmarshal(data, &ep); err != nil {
+		t.Fatalf("unmarshalling default.xml: %v", err)
+	}
+
+	hasStep := func(f flowXML, name string) bool {
+		for _, s := range append(append([]stepXML(nil), f.Request...), f.Response...) {
+			if s.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	blockIdx := -1
+	firstCalloutIdx := -1
+	var blockCond string
+	for i, f := range ep.Flows {
+		if hasStep(f, "Callout") {
+			if strings.Contains(strings.ToLower(f.Condition), "credential") {
+				t.Fatalf("flow %q still routes credential path to Callout: %s", f.Name, f.Condition)
+			}
+			if firstCalloutIdx == -1 {
+				firstCalloutIdx = i
+			}
+		}
+		if hasStep(f, "Return404") && strings.Contains(f.Condition, "request.path") && strings.Contains(strings.ToLower(f.Condition), "credential") {
+			if blockIdx == -1 {
+				blockIdx = i
+				blockCond = f.Condition
+			}
+		}
+	}
+
+	if blockIdx == -1 {
+		t.Fatalf("expected an early Return404 flow blocking request.path containing credential")
+	}
+	if firstCalloutIdx == -1 {
+		t.Fatalf("expected at least one Callout flow (Bootstrap/Region/AXPublisher)")
+	}
+	if blockIdx >= firstCalloutIdx {
+		t.Fatalf("credential Return404 flow (index %d) must precede first Callout flow (index %d)", blockIdx, firstCalloutIdx)
+	}
+
+	// Extract the JavaRegex pattern from the XML Condition and test it against
+	// every path that edge-micro-javacallout's Callout.execute would dispatch to Credential.
+	m := regexp.MustCompile(`request\.path\s+(?:JavaRegex|~~)\s+"([^"]+)"`).FindStringSubmatch(blockCond)
+	if len(m) != 2 {
+		t.Fatalf("expected request.path JavaRegex condition, got %q", blockCond)
+	}
+	re, err := regexp.Compile("^" + m[1] + "$")
+	if err != nil {
+		t.Fatalf("compiling condition regex %q: %v", m[1], err)
+	}
+
+	blockedPaths := []string{
+		"/edgemicro/credential/organization/org/environment/env",
+		"/edgemicro/credential/organization/org/environment/env/",
+		"/edgemicro/axpublisher/organization/org/environment/env/credential",
+		"/edgemicro/axpublisher/organization/org/environment/env/xcredentialy",
+		"/edgemicro/bootstrap/organization/org/environment/env/credential",
+		"/edgemicro/region/organization/org/environment/env/credential",
+		"/edgemicro/axpublisher/organization/org/environment/env/CREDENTIAL",
+		"/edgemicro/axpublisher/organization/org/environment/env/foo\ncredential",
+	}
+	for _, p := range blockedPaths {
+		if !re.MatchString(p) {
+			t.Errorf("expected condition %q to block %q", blockCond, p)
+		}
+	}
+
+	allowedPaths := []string{
+		"/edgemicro/v2/version",
+		"/edgemicro/quotas/organization/org/environment/env",
+		"/edgemicro/bootstrap/organization/org/environment/env",
+		"/edgemicro/region/organization/org/environment/env",
+		"/edgemicro/axpublisher/organization/org/environment/env",
+	}
+	for _, p := range allowedPaths {
+		if re.MatchString(p) {
+			t.Errorf("expected condition %q NOT to block legitimate path %q", blockCond, p)
+		}
 	}
 }
