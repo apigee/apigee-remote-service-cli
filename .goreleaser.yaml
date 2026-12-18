@@ -12,17 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+version: 2
+
 builds:
   - id: default
     main: main.go
     goos:
+      - linux
       - windows
       - darwin
-      - linux
     goarch:
       - amd64
     env:
       - CGO_ENABLED=0
+
   - id: goboring
     main: main.go
     goos:
@@ -31,22 +34,29 @@ builds:
       - amd64
     env:
       - CGO_ENABLED=1
+      - GOFIPS140=latest
+      - GODEBUG=fips140=on
 
 archives:
   - id: default
-    format: tar.gz
-    replacements:
-      darwin: macOS
-      amd64: 64-bit
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_
+      {{- if eq .Os "darwin" }}macOS{{ else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "amd64" }}64-bit{{ else }}{{ .Arch }}{{ end }}
     files:
       - LICENSE
       - README.md
     builds:
       - default
+
   - id: goboring
-    format: tar.gz
-    replacements:
-      amd64: 64-bit_goboring
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_
+      {{- if eq .Arch "amd64" }}64-bit_goboring{{ else }}{{ .Arch }}{{ end }}
     files:
       - LICENSE
       - README.md
