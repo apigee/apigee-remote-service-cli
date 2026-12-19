@@ -15,19 +15,18 @@
 package provision
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
-	rnd "math/rand"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/apigee/apigee-remote-service-cli/v2/apigee"
 	"github.com/apigee/apigee-remote-service-cli/v2/shared"
@@ -160,17 +159,15 @@ func (p *provision) getOrCreateKVM(cred *keySecret, printf shared.FormatFn) erro
 	return nil
 }
 
+var randRead = rand.Read
+
 // hash for key and secret
 func newHash() (string, error) {
-	t := time.Now()
-	h := sha256.New()
-	// We still use rnd.Int() to maintain the existing logic of adding
-	// a random integer to the hash input.
-	if _, err := h.Write([]byte(t.String() + string(rune(rnd.Int())))); err != nil {
+	b := make([]byte, 32)
+	if _, err := randRead(b); err != nil {
 		return "", err
 	}
-	str := hex.EncodeToString(h.Sum(nil))
-	return str, nil
+	return hex.EncodeToString(b), nil
 }
 
 func opdkCredentialKVMName(org, env string) string {

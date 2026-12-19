@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"encoding/xml"
@@ -1174,4 +1175,47 @@ func TestInternalProxyCalloutNeverServesCredential(t *testing.T) {
 			t.Errorf("expected condition %q NOT to block legitimate path %q", blockCond, p)
 		}
 	}
+}
+
+func TestNewHashCryptoRand(t *testing.T) {
+	hexRe := regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+	seen := make(map[string]struct{}, 64)
+	for i := 0; i < 64; i++ {
+		before := time.Now()
+		got, err := newHash()
+		after := time.Now()
+		if err != nil {
+			t.Fatalf("newHash() unexpected error: %v", err)
+		}
+		if !hexRe.MatchString(got) {
+			t.Fatalf("newHash() = %q, want 64 lowercase hex characters", got)
+		}
+		if raw, err := hex.DecodeString(got); err != nil || len(raw) != 32 {
+			t.Fatalf("newHash() decoded length = %d, err = %v; want 32 bytes", len(raw), err)
+		}
+		if _, dup := seen[got]; dup {
+			t.Fatalf("newHash() returned duplicate value %q", got)
+		}
+		seen[got] = struct{}{}
+
+		// Verify output is not generated from the legacy predictable timestamp + U+FFFD hash.
+		for _, ts := range []time.Time{before, after} {
+			legacy := sha256.Sum256([]byte(ts.String() + string(rune(0xFFFD))))
+			if got == hex.EncodeToString(legacy[:]) {
+				t.Fatalf("newHash() matched legacy timestamp-based hash %q", got)
+			}
+		}
+	}
+
+	t.Run("propagates crypto/rand failure", func(t *testing.T) {
+		orig := randRead
+		t.Cleanup(func() { randRead = orig })
+		randRead = func([]byte) (int, error) {
+			return 0, fmt.Errorf("entropy source unavailable")
+		}
+		if got, err := newHash(); err == nil {
+			t.Fatalf("newHash() = %q, nil; want error", got)
+		}
+	})
 }
