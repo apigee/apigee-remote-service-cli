@@ -109,3 +109,78 @@ func TestFetchingOldJWKSError(t *testing.T) {
 		t.Error("returned jwks is not nil")
 	}
 }
+
+func makeJWKWithKID(t *testing.T, kid string) jwk.Key {
+	t.Helper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, certKeyLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwkKey, err := jwk.New(&privateKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = jwkKey.Set(jwk.KeyIDKey, kid); err != nil {
+		t.Fatal(err)
+	}
+	if err = jwkKey.Set(jwk.AlgorithmKey, jwa.RS256); err != nil {
+		t.Fatal(err)
+	}
+	return jwkKey
+}
+
+func TestRotateJWKSRetainsLocalKeyOverNetworkKeys(t *testing.T) {
+	attackerJWKS := jwk.NewSet()
+	attackerJWKS.Add(makeJWKWithKID(t, "9999-12-31T23:59:59Z"))
+	attackerJWKS.Add(makeJWKWithKID(t, "9998-12-31T23:59:59Z"))
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(attackerJWKS); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	defer ts.Close()
+
+	r := &RootArgs{
+		RemoteServiceProxyURL: ts.URL,
+		RemoteTokenProxyURL:   ts.URL,
+	}
+
+	t.Run("future network kids cannot displace fresh local key", func(t *testing.T) {
+		localKID := "2026-06-26T12:00:00Z"
+		localSet := jwk.NewSet()
+		localSet.Add(makeJWKWithKID(t, localKID))
+
+		got, err := r.RotateJWKS(localSet, 2)
+		if err != nil {
+			t.Fatalf("RotateJWKS unexpected error: %v", err)
+		}
+		if got.Len() != 2 {
+			t.Fatalf("got %d keys, want 2", got.Len())
+		}
+		if _, found := got.LookupKeyID(localKID); !found {
+			t.Fatalf("fresh local key %q was displaced by network keys", localKID)
+		}
+		if _, found := got.LookupKeyID("9998-12-31T23:59:59Z"); found {
+			t.Fatalf("second network key should have been truncated away")
+		}
+	})
+
+	t.Run("drops all network keys when local keys already fill truncate limit", func(t *testing.T) {
+		localSet := jwk.NewSet()
+		localSet.Add(makeJWKWithKID(t, "2026-06-26T12:00:00Z"))
+		localSet.Add(makeJWKWithKID(t, "2026-06-26T12:01:00Z"))
+
+		got, err := r.RotateJWKS(localSet, 2)
+		if err != nil {
+			t.Fatalf("RotateJWKS unexpected error: %v", err)
+		}
+		if got.Len() != 2 {
+			t.Fatalf("got %d keys, want 2", got.Len())
+		}
+		if _, found := got.LookupKeyID("9999-12-31T23:59:59Z"); found {
+			t.Fatalf("network key must not displace local keys when truncate limit is already met")
+		}
+	})
+}
