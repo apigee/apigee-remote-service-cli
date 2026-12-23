@@ -37,7 +37,7 @@
         <VersionInfo resourceName="java://products-javacallout-2.0.0.jar" version="SHA-512:c8b3654d4f8526b3cdd4b44a270e54a3b2a37e5593b3c700d6c29169dc2e32a37fcf806f05fde9f06342cd254e71d9a6f6a05a91bfa8fc5ca3e198a231b19802"/>
         <VersionInfo resourceName="jsc://eval-quota-result.js" version="SHA-512:0d6d041e6d3aeb601ddbc215329509b4ac4feedc3f160948568f50576094af05eb81ee7b06e0da7b00b82fe9aab9b9d2c093e6285f28c41a8240e6c3354e301f"/>
         <VersionInfo resourceName="jsc://parse-product-cache.js" version="SHA-512:4270cf20b6de3af17774094590509c09687edd5f2f71c21ac353b52911734898427d1df4db8e4d1cabb9f9c741649830fe6f50150f2b02d87d472db708ab2721"/>
-        <VersionInfo resourceName="jsc://set-jwt-variables.js" version="SHA-512:9e28241cc23452b4508691bec9a04265eef8a5104a8833185fe5cc69415423e5986e81cbba92b3c7af0244e8d1cd59a8c065169c512e5b54a4242e5d868989ac"/>
+        <VersionInfo resourceName="jsc://set-jwt-variables.js" version="SHA-512:fbbec9ea9609e9d3d197bc3614e2b0dfae7c8604c594150491ffe21ea4f388022263d5c521ca262f9ad475397c977a191b36cea7284dbe0f8153bbaf1be29ba2"/>
         <VersionInfo resourceName="jsc://set-product-cache.js" version="SHA-512:df8f647795324bcac3ef7b0467ae4eae0cc4c9006f77aedc4ba3df88eee48c44bfab43cf3ccb6ca736e2ddebce98611e5e3e6be1c1b1e7a3179ab294e0ea5540"/>
         <VersionInfo resourceName="jsc://set-quota-variables.js" version="SHA-512:361e8417c187ca41d24a6077d196fffcc0abd73080e22983f8e9391a4ff9a915b27197ed45932370458b34de5b7491f9e89dda42c64062497029e453c0ec814f"/>
         <VersionInfo resourceName="jsc://set-verifykey-response.js" version="SHA-512:1ba1e41b64e992acb6e4cc82803a269fe427966453ffabac2b77ff63fc7870a2456cb9fdb806d8166f8beec9deddcde1539a83f79cd0550bc3b31f57f60d4304"/>

@@ -22,7 +22,7 @@
         <VersionInfo resourceName="default" version="SHA-512:82ddac6d57afd69d7a42447425d91db065bdb88a0d5903d4467a4d26996733190650b1b66da339933bca0e21e16a91cb8b154e38c3423ad7b614fe89a34ad9fe"/>
     </ProxyEndpoints>
     <Resources>
-        <VersionInfo resourceName="jsc://set-jwt-variables.js" version="SHA-512:9e28241cc23452b4508691bec9a04265eef8a5104a8833185fe5cc69415423e5986e81cbba92b3c7af0244e8d1cd59a8c065169c512e5b54a4242e5d868989ac"/>
+        <VersionInfo resourceName="jsc://set-jwt-variables.js" version="SHA-512:fbbec9ea9609e9d3d197bc3614e2b0dfae7c8604c594150491ffe21ea4f388022263d5c521ca262f9ad475397c977a191b36cea7284dbe0f8153bbaf1be29ba2"/>
         <VersionInfo resourceName="jsc://set-token-response.js" version="SHA-512:cd1e360d1af58db3415d7bd2dc2550faedfbb36c71cd74389c704af3c435c204cbdca40731c08e13672432a8411a597cf3763f5147085376fdfef57b73925694"/>
     </Resources>
     <SharedFlows/>

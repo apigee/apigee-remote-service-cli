@@ -32,8 +32,17 @@ try {
             && (credential.ExpiresAt == -1 || credential.ExpiresAt > now)
             && credential.Status == "approved") {
                 credential.ApiProducts.ApiProduct.forEach(function(apiProduct){
-                    if (apiProduct.Status == "approved") {
-                      apiProductsList.push(apiProduct.Name);
+                    if (apiProduct.Status == "approved" && typeof apiProduct.Name === "string") {
+                      // Reject product names containing commas or surrounding whitespace
+                      // so GenerateJWT (array="true", comma-delimited) cannot split one
+                      // product name into multiple api_product_list claims or collapse
+                      // a crafted name onto another product.
+                      var productName = apiProduct.Name;
+                      if (productName.length > 0
+                          && productName.indexOf(",") === -1
+                          && !/^\s|\s$/.test(productName)) {
+                        apiProductsList.push(productName);
+                      }
                     }
                 });
             }
