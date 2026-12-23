@@ -49,7 +49,7 @@
           <Name>SetQuotaResponse</Name>
         </Step>
       </Response>
-      <Condition>(proxy.pathsuffix MatchesPath "/quotas**") and (request.verb = "POST")</Condition>
+      <Condition>(proxy.pathsuffix MatchesPath "/quotas**") and (request.verb = "POST") and (apigee.edgemicro.authenicate = "true")</Condition>
     </Flow>
     <Flow name="Bootstrap">
       <Response>
@@ -73,7 +73,7 @@
           <Name>Callout</Name>
         </Step>
       </Response>
-      <Condition>( proxy.pathsuffix MatchesPath "/axpublisher/**" and (request.verb = "POST")</Condition>
+      <Condition>(proxy.pathsuffix MatchesPath "/axpublisher/**") and (request.verb = "POST") and (apigee.edgemicro.authenicate = "true")</Condition>
     </Flow>
     <Flow name="NoAuthFlow">
       <Request>

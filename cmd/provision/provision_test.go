@@ -1219,3 +1219,92 @@ func TestNewHashCryptoRand(t *testing.T) {
 		}
 	})
 }
+
+func TestInternalProxyRequiresAuthOnProtectedFlows(t *testing.T) {
+	data, err := embedded.ReadFile("proxies/internal-proxy/apiproxy/proxies/default.xml")
+	if err != nil {
+		t.Fatalf("reading internal-proxy default.xml: %v", err)
+	}
+
+	type stepXML struct {
+		Name string `xml:"Name"`
+	}
+	type flowXML struct {
+		Name      string    `xml:"name,attr"`
+		Condition string    `xml:"Condition"`
+		Request   []stepXML `xml:"Request>Step"`
+		Response  []stepXML `xml:"Response>Step"`
+	}
+	type proxyEndpointXML struct {
+		Flows []flowXML `xml:"Flows>Flow"`
+	}
+
+	var ep proxyEndpointXML
+	if err := xml.Unmarshal(data, &ep); err != nil {
+		t.Fatalf("unmarshalling default.xml: %v", err)
+	}
+
+	authGateRe := regexp.MustCompile(`apigee\.edgemicro\.authenicate\s*=\s*"true"`)
+	hasBalancedParens := func(s string) bool {
+		depth := 0
+		for _, r := range s {
+			switch r {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+		return depth == 0
+	}
+	hasStep := func(f flowXML, name string) bool {
+		for _, s := range append(append([]stepXML(nil), f.Request...), f.Response...) {
+			if s.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	requiredAuthFlows := map[string]bool{
+		"DistributedQuota": false,
+		"Bootstrap":        false,
+		"Region":           false,
+		"AXPublisher":      false,
+	}
+
+	noAuthIdx := -1
+	maxProtectedIdx := -1
+	for i, f := range ep.Flows {
+		if !hasBalancedParens(f.Condition) {
+			t.Errorf("flow %q has unbalanced parentheses in condition: %q", f.Name, f.Condition)
+		}
+		if _, required := requiredAuthFlows[f.Name]; required {
+			requiredAuthFlows[f.Name] = true
+			if i > maxProtectedIdx {
+				maxProtectedIdx = i
+			}
+			if !authGateRe.MatchString(f.Condition) {
+				t.Errorf("flow %q must require apigee.edgemicro.authenicate = \"true\"; got condition %q", f.Name, f.Condition)
+			}
+		}
+		if (hasStep(f, "DistributedQuota") || hasStep(f, "Callout")) && !authGateRe.MatchString(f.Condition) {
+			t.Errorf("flow %q invokes DistributedQuota/Callout without auth gate: %q", f.Name, f.Condition)
+		}
+		if f.Name == "NoAuthFlow" && hasStep(f, "Return401") {
+			noAuthIdx = i
+		}
+	}
+
+	for name, seen := range requiredAuthFlows {
+		if !seen {
+			t.Errorf("expected flow %q in internal-proxy default.xml", name)
+		}
+	}
+	if noAuthIdx == -1 || noAuthIdx <= maxProtectedIdx {
+		t.Errorf("expected NoAuthFlow (index %d) to follow protected flows (max index %d) to return 401 on unauthenticated requests", noAuthIdx, maxProtectedIdx)
+	}
+}
