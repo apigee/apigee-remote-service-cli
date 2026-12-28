@@ -69,25 +69,38 @@ func (r *RootArgs) RotateJWKS(set jwk.Set, truncate int) (jwk.Set, error) {
 		}
 		return
 	}
-	keys := getKeys(set)
+	newKeys := getKeys(set)
 
+	var oldKeys []jwk.Key
 	if truncate > 1 { // if 1, just skip getting old
 		var oldJWKS jwk.Set
 		var err error
 		certsURL := r.GetCertsURL()
-		if oldJWKS, err = jwk.Fetch(context.Background(), certsURL); err != nil {
+		if oldJWKS, err = jwk.Fetch(ctx, certsURL); err != nil {
 			return nil, errors.Wrapf(err, "retrieving JWKs from: %s", certsURL)
 		}
-		keys = append(keys, getKeys(oldJWKS)...)
+		oldKeys = getKeys(oldJWKS)
 	}
 
-	sort.Sort(sort.Reverse(byKID(keys)))
-	if truncate > 0 && len(keys) > truncate {
-		keys = keys[:truncate]
+	// Sort and truncate only the network-fetched old keys; locally generated
+	// new key(s) are always retained first so a malicious /certs response
+	// cannot displace them from the resulting trusted JWKS.
+	sort.Sort(sort.Reverse(byKID(newKeys)))
+	sort.Sort(sort.Reverse(byKID(oldKeys)))
+	if truncate > 0 {
+		if len(newKeys) >= truncate {
+			newKeys = newKeys[:truncate]
+			oldKeys = nil
+		} else if keep := truncate - len(newKeys); len(oldKeys) > keep {
+			oldKeys = oldKeys[:keep]
+		}
 	}
 
 	newSet := jwk.NewSet()
-	for _, k := range keys {
+	for _, k := range newKeys {
+		newSet.Add(k)
+	}
+	for _, k := range oldKeys {
 		newSet.Add(k)
 	}
 
